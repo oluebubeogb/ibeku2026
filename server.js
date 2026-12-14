@@ -181,16 +181,18 @@ const KO_BRACKET = {
 };
 const KO_ORDER = ["qf1", "qf2", "qf3", "qf4", "sf1", "sf2", "third", "final"];
 
-function groupStageComplete() {
+/** True when every match in one group is FULL_TIME with scores. */
+function groupComplete(grp) {
   const r = db
     .prepare(
       "SELECT COUNT(*) AS total, " +
       "SUM(CASE WHEN status = 'FULL_TIME' AND ft_h IS NOT NULL AND ft_a IS NOT NULL THEN 1 ELSE 0 END) AS done " +
-      "FROM matches WHERE stage = 'GROUP'"
+      "FROM matches WHERE stage = 'GROUP' AND grp = ?"
     )
-    .get();
+    .get(grp);
   return r.total > 0 && r.total === r.done;
 }
+
 
 /** Winner / loser of a finished knockout match (penalties decide a draw). */
 function koOutcome(m) {
@@ -217,15 +219,15 @@ const koState = {};
 function resolveKnockouts() {
   const getM = db.prepare("SELECT * FROM matches WHERE id = ?");
   const setTeams = db.prepare("UPDATE matches SET home = ?, away = ? WHERE id = ?");
-  const complete = groupStageComplete();
+  // Per-group: a group feeds its QF slots as soon as that group is complete
   const tables = {};
-  if (complete) for (const g of ["A", "B", "C", "D"]) tables[g] = calculateTable(g);
+  for (const g of ["A", "B", "C", "D"]) if (groupComplete(g)) tables[g] = calculateTable(g);
 
   const outcomes = {}; // id -> outcome based on the teams actually stored
 
   const ref = (r) => {
     if (/^[WR][A-D]$/.test(r)) {
-      if (!complete) return null;
+      if (!tables[r[1]]) return null;
       const row = tables[r[1]][r[0] === "W" ? 0 : 1];
       return row ? row.id : null;
     }
@@ -243,8 +245,21 @@ function resolveKnockouts() {
     let conflict = null;
 
     if (m.home !== want.home || m.away !== want.away) {
-      if (hasResult(m) && (m.home || m.away)) {
-        conflict = "Result was recorded with different teams than the current bracket gives. Correct or clear this result.";
+      if (hasResult(m)) {
+        // Scored match: keep any team already stored; only fill a side that was still a placeholder.
+        const next = { home: m.home, away: m.away };
+        for (const side of ["home", "away"]) {
+          if (m[side] && m[side] !== want[side]) {
+            conflict = "Result was recorded with different teams than the current bracket gives. Correct or clear this result.";
+          } else if (!m[side]) {
+            next[side] = want[side];
+          }
+        }
+        if (next.home !== m.home || next.away !== m.away) {
+          setTeams.run(next.home, next.away, id);
+          m.home = next.home;
+          m.away = next.away;
+        }
       } else {
         setTeams.run(want.home, want.away, id);
         m.home = want.home;
