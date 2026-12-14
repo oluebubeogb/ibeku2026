@@ -50,6 +50,11 @@ function initDb() {
     );
   `);
 
+  // Knockout: penalty shootout scores (added for auto-progression)
+  const cols = db.prepare("PRAGMA table_info(matches)").all().map((c) => c.name);
+  if (!cols.includes("pen_h")) db.exec("ALTER TABLE matches ADD COLUMN pen_h INTEGER");
+  if (!cols.includes("pen_a")) db.exec("ALTER TABLE matches ADD COLUMN pen_a INTEGER");
+
   const teamCount = db.prepare("SELECT COUNT(*) AS c FROM teams").get().c;
   if (teamCount === 0) seed();
   const admin = db.prepare("SELECT 1 FROM admin WHERE id = 1").get();
@@ -157,6 +162,104 @@ function migrateResults() {
 initDb();
 migrateResults();
 
+/* ============================================================
+   KNOCKOUT AUTO-PROGRESSION
+   Pairing comes from the seeded bracket (home_slot / away_slot).
+   Edit this constant to change who meets whom.
+   Group refs: "WA" = Winner Group A, "RB" = Runner-up Group B
+   Match refs: "W:qf1" = Winner QF1, "L:sf1" = Loser SF1
+   ============================================================ */
+const KO_BRACKET = {
+  qf1: ["WA", "RB"],
+  qf2: ["WB", "RA"],
+  qf3: ["WC", "RD"],
+  qf4: ["WD", "RC"],
+  sf1: ["W:qf1", "W:qf3"],
+  sf2: ["W:qf2", "W:qf4"],
+  third: ["L:sf1", "L:sf2"],
+  final: ["W:sf1", "W:sf2"],
+};
+const KO_ORDER = ["qf1", "qf2", "qf3", "qf4", "sf1", "sf2", "third", "final"];
+
+function groupStageComplete() {
+  const r = db
+    .prepare(
+      "SELECT COUNT(*) AS total, " +
+      "SUM(CASE WHEN status = 'FULL_TIME' AND ft_h IS NOT NULL AND ft_a IS NOT NULL THEN 1 ELSE 0 END) AS done " +
+      "FROM matches WHERE stage = 'GROUP'"
+    )
+    .get();
+  return r.total > 0 && r.total === r.done;
+}
+
+/** Winner / loser of a finished knockout match (penalties decide a draw). */
+function koOutcome(m) {
+  if (!m || m.status !== "FULL_TIME" || m.ft_h == null || m.ft_a == null || !m.home || !m.away) return null;
+  if (m.ft_h > m.ft_a) return { winner: m.home, loser: m.away };
+  if (m.ft_a > m.ft_h) return { winner: m.away, loser: m.home };
+  if (m.pen_h != null && m.pen_a != null && m.pen_h !== m.pen_a) {
+    return m.pen_h > m.pen_a ? { winner: m.home, loser: m.away } : { winner: m.away, loser: m.home };
+  }
+  return null; // draw with no (valid) penalty result
+}
+
+function hasResult(m) {
+  return m.ft_h != null || m.ft_a != null || m.ht_h != null || m.ht_a != null;
+}
+
+/**
+ * Recompute every knockout slot from current results.
+ * A knockout match that already has a score keeps its teams; if the computed
+ * teams differ it is flagged as a conflict instead of being changed.
+ * koState (in memory) holds conflicts for the API.
+ */
+const koState = {};
+function resolveKnockouts() {
+  const getM = db.prepare("SELECT * FROM matches WHERE id = ?");
+  const setTeams = db.prepare("UPDATE matches SET home = ?, away = ? WHERE id = ?");
+  const complete = groupStageComplete();
+  const tables = {};
+  if (complete) for (const g of ["A", "B", "C", "D"]) tables[g] = calculateTable(g);
+
+  const outcomes = {}; // id -> outcome based on the teams actually stored
+
+  const ref = (r) => {
+    if (/^[WR][A-D]$/.test(r)) {
+      if (!complete) return null;
+      const row = tables[r[1]][r[0] === "W" ? 0 : 1];
+      return row ? row.id : null;
+    }
+    const [kind, id] = r.split(":");
+    const o = outcomes[id];
+    if (!o) return null;
+    return kind === "W" ? o.winner : o.loser;
+  };
+
+  for (const id of KO_ORDER) {
+    const m = getM.get(id);
+    if (!m || !KO_BRACKET[id]) continue;
+    const [rh, ra] = KO_BRACKET[id];
+    const want = { home: ref(rh), away: ref(ra) };
+    let conflict = null;
+
+    if (m.home !== want.home || m.away !== want.away) {
+      if (hasResult(m) && (m.home || m.away)) {
+        conflict = "Result was recorded with different teams than the current bracket gives. Correct or clear this result.";
+      } else {
+        setTeams.run(want.home, want.away, id);
+        m.home = want.home;
+        m.away = want.away;
+      }
+    }
+    outcomes[id] = koOutcome(m);
+    if (!conflict && m.status === "FULL_TIME" && m.ft_h != null && m.ft_h === m.ft_a && m.home && m.away && !outcomes[id]) {
+      conflict = "Drawn match: enter the penalty shootout score so the winner advances.";
+    }
+    koState[id] = { conflict };
+  }
+}
+resolveKnockouts();
+
 function calculateTable(grp) {
   const teams = db.prepare("SELECT * FROM teams WHERE grp = ?").all(grp);
   const map = Object.fromEntries(
@@ -204,8 +307,12 @@ function enrichMatch(m) {
     awayName: awayTeam?.name || m.away_slot || "TBD",
     homeShort: homeTeam?.short || null,
     awayShort: awayTeam?.short || null,
+    koConflict: m.stage !== "GROUP" ? koState[m.id]?.conflict || null : null,
+    koWinner: m.stage !== "GROUP" ? koOutcome(m)?.winner || null : null,
   };
 }
+
+const num = (v) => (v === "" || v == null ? null : Number(v));
 
 const app = express();
 app.use(express.json());
@@ -224,6 +331,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.get("/api/matches", (req, res) => {
+  resolveKnockouts();
   const stage = req.query.stage;
   let rows;
   if (stage === "GROUP") {
@@ -271,7 +379,7 @@ app.get("/api/auth/me", (req, res) => {
 
 app.post("/api/admin/matches", (req, res) => {
   if (!isAuthed(req)) return res.status(401).json({ error: "Unauthorized" });
-  const { id, status, ht_h, ht_a, ft_h, ft_a, home, away } = req.body || {};
+  const { id, status, ht_h, ht_a, ft_h, ft_a, home, away, pen_h, pen_a } = req.body || {};
   if (!id) return res.status(400).json({ error: "Missing id" });
   const allowed = ["SCHEDULED", "LIVE", "HALF_TIME", "FULL_TIME", "POSTPONED"];
   if (status && !allowed.includes(status)) return res.status(400).json({ error: "Bad status" });
@@ -281,7 +389,8 @@ app.post("/api/admin/matches", (req, res) => {
       status = COALESCE(?, status),
       ht_h = ?, ht_a = ?, ft_h = ?, ft_a = ?,
       home = COALESCE(?, home),
-      away = COALESCE(?, away)
+      away = COALESCE(?, away),
+      pen_h = ?, pen_a = ?
     WHERE id = ?`
   ).run(
     status || null,
@@ -291,9 +400,12 @@ app.post("/api/admin/matches", (req, res) => {
     ft_a === "" || ft_a == null ? null : Number(ft_a),
     home || null,
     away || null,
+    num(pen_h),
+    num(pen_a),
     id
   );
-  res.json({ ok: true });
+  resolveKnockouts();
+  res.json({ ok: true, conflict: koState[id]?.conflict || null });
 });
 
 app.get("*", (_req, res) => {

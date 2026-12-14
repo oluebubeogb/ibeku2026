@@ -14,6 +14,44 @@ function formatDate(iso) {
   }
 }
 
+function teamName(id) {
+  return (window.__teams && window.__teams[id]) || id;
+}
+
+function koNote(m) {
+  if (!m.stage || m.stage === "GROUP") return "";
+  let out = "";
+  if (m.pen_h != null && m.pen_a != null && m.ft_h != null && m.ft_h === m.ft_a) {
+    out += `<p class="note ko-note">Penalties ${m.pen_h} – ${m.pen_a}</p>`;
+  }
+  if (m.koWinner) out += `<p class="note ko-note">Winner: <strong>${teamName(m.koWinner)}</strong></p>`;
+  if (m.koConflict) out += `<p class="note ko-warn">${m.koConflict}</p>`;
+  return out;
+}
+
+function bracketView(matches) {
+  const by = Object.fromEntries(matches.map((m) => [m.id, m]));
+  const cell = (id) => {
+    const m = by[id];
+    if (!m) return "";
+    const pens = m.pen_h != null && m.pen_a != null && m.ft_h === m.ft_a;
+    const score = (side) =>
+      m.ft_h == null ? "" : `<b>${side === "h" ? m.ft_h : m.ft_a}${pens ? ` (${side === "h" ? m.pen_h : m.pen_a})` : ""}</b>`;
+    const row = (side) => {
+      const tid = side === "h" ? m.home : m.away;
+      const won = m.koWinner && tid === m.koWinner ? " won" : "";
+      return `<div class="bk-team${won}${tid ? "" : " tbd"}"><span>${side === "h" ? m.homeName : m.awayName}</span>${score(side)}</div>`;
+    };
+    return `<div class="bk-match"><div class="bk-slot">${m.slot || ""}</div>${row("h")}${row("a")}</div>`;
+  };
+  const col = (title, ids) => `<div class="bk-col"><h4>${title}</h4>${ids.map(cell).join("")}</div>`;
+  return `<div class="bracket">
+    ${col("Quarter-finals", ["qf1", "qf2", "qf3", "qf4"])}
+    ${col("Semi-finals", ["sf1", "sf2"])}
+    ${col("Final", ["final"])}
+  </div>${by.third ? `<div class="bracket-third"><h4>Third place</h4>${cell("third")}</div>` : ""}`;
+}
+
 function matchCard(m) {
   const live = m.status === "LIVE" || m.status === "HALF_TIME";
   const hasScore = m.ft_h != null || (live && (m.ft_h != null || m.ht_h != null));
@@ -47,6 +85,7 @@ function matchCard(m) {
   return `<article class="card match">
     <div class="match-meta">${meta}</div>
     ${line}
+    ${koNote(m)}
   </article>`;
 }
 
@@ -62,7 +101,17 @@ async function api(path, opts) {
 
 /* ---------- Pages ---------- */
 
+async function loadTeams() {
+  if (window.__teams) return;
+  try {
+    const groups = await api("/api/standings");
+    window.__teams = {};
+    groups.forEach((g) => g.table.forEach((t) => (window.__teams[t.id] = t.name)));
+  } catch {}
+}
+
 async function pageHome() {
+  await loadTeams();
   const matches = await api("/api/matches");
   const live = matches.filter((m) => m.status === "LIVE" || m.status === "HALF_TIME");
   const upcoming = matches.filter((m) => m.status === "SCHEDULED").slice(0, 8);
@@ -89,6 +138,7 @@ async function pageHome() {
 }
 
 async function pageFixtures() {
+  await loadTeams();
   const matches = await api("/api/matches");
   return `
     <section class="hero"><h1>Fixtures</h1><p>Full group stage & knockout schedule</p></section>
@@ -121,9 +171,11 @@ async function pageStandings() {
 }
 
 async function pageKnockout() {
+  await loadTeams();
   const matches = await api("/api/matches?stage=KO");
   const stages = ["QUARTER_FINAL", "SEMI_FINAL", "THIRD_PLACE", "FINAL"];
-  let html = `<section class="hero"><h1>Knockout</h1><p>Road to the final</p></section>`;
+  let html = `<section class="hero"><h1>Knockout</h1><p>Road to the final · slots fill in automatically</p></section>`;
+  html += bracketView(matches);
   for (const stage of stages) {
     const list = matches.filter((m) => m.stage === stage);
     if (!list.length) continue;
@@ -156,6 +208,7 @@ async function pageAdmin() {
     <button class="btn btn-ghost" id="logout-btn">Logout</button>
   </div>`;
 
+  window.__adminMatches = Object.fromEntries(matches.map((m) => [m.id, m]));
   for (const m of matches) {
     html += `<div class="card admin-form" data-id="${m.id}">
       <div class="match-meta" style="margin-bottom:8px">
@@ -177,7 +230,15 @@ async function pageAdmin() {
         <div><label>FT Home</label><input type="number" min="0" class="ftH" value="${m.ft_h ?? ""}" /></div>
         <div><label>FT Away</label><input type="number" min="0" class="ftA" value="${m.ft_a ?? ""}" /></div>
       </div>
-      <button class="btn save-btn">Save</button><span class="ok"></span>
+      ${
+        m.stage !== "GROUP"
+          ? `<div class="grid ko-pens">
+        <div><label>Pens Home (if drawn)</label><input type="number" min="0" class="penH" value="${m.pen_h ?? ""}" /></div>
+        <div><label>Pens Away (if drawn)</label><input type="number" min="0" class="penA" value="${m.pen_a ?? ""}" /></div>
+      </div>`
+          : ""
+      }
+      <button class="btn save-btn">Save</button><span class="ok"></span>${m.koConflict ? `<p class="note ko-warn">${m.koConflict}</p>` : ""}
     </div>`;
   }
   return html;
@@ -240,10 +301,19 @@ function bindAdmin() {
         ft_h: $(".ftH", card).value,
         ft_a: $(".ftA", card).value,
       };
+      const penH = $(".penH", card);
+      if (penH) {
+        body.pen_h = penH.value;
+        body.pen_a = $(".penA", card).value;
+      } else {
+        const prev = (window.__adminMatches || {})[id] || {};
+        body.pen_h = prev.pen_h;
+        body.pen_a = prev.pen_a;
+      }
       try {
-        await api("/api/admin/matches", { method: "POST", body: JSON.stringify(body) });
+        const r = await api("/api/admin/matches", { method: "POST", body: JSON.stringify(body) });
         const ok = $(".ok", card);
-        ok.textContent = "Saved";
+        ok.textContent = r.conflict ? "Saved — " + r.conflict : "Saved";
         setTimeout(() => (ok.textContent = ""), 2500);
       } catch {
         $(".ok", card).textContent = "Failed";

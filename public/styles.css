@@ -226,3 +226,16 @@ footer {
   border-top: 1px solid var(--line); margin-top: 32px;
 }
 .empty { color: var(--muted); font-size: 0.9rem; padding: 12px 0; }
+
+/* Knockout bracket */
+.bracket { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)); gap: 10px; overflow-x: auto; margin-bottom: 12px; }
+.bk-col { display: flex; flex-direction: column; justify-content: space-around; gap: 8px; }
+.bk-col h4, .bracket-third h4 { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.bk-match { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px; box-shadow: var(--shadow); }
+.bk-slot { font-size: 0.65rem; color: var(--muted); font-weight: 700; }
+.bk-team { display: flex; justify-content: space-between; gap: 6px; font-size: 0.78rem; padding: 2px 0; }
+.bk-team.tbd { color: var(--muted); font-style: italic; }
+.bk-team.won { font-weight: 800; color: var(--green-deep); }
+.bracket-third { max-width: 240px; margin-bottom: 12px; }
+.ko-note { margin-top: 6px; text-align: center; }
+.ko-warn { margin-top: 6px; color: var(--live); font-weight: 600; }
